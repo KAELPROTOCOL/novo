@@ -10,7 +10,7 @@
 //!    challenge defeats it. This is the "at least one honest challenger" that
 //!    v1's security rests on.
 
-use keystone_verifier::chain::{ChainError, Checkpoint};
+use keystone_verifier::chain::ChainError;
 use keystone_verifier::fraud::{find_fraud, Fraud, OrderParams};
 use keystone_verifier::header::BlockHeader;
 use keystone_verifier::merkle::MerkleProof;
@@ -129,6 +129,7 @@ pub fn assess_claim(
 mod tests {
     use super::*;
     use keystone_verifier::builder::{coinbase, mine_block, payment_tx};
+    use keystone_verifier::chain::Checkpoint;
     use keystone_verifier::Hash256;
 
     const SCRIPT: [u8; 6] = [0x00, 0x14, 0xaa, 0xbb, 0xcc, 0xdd];

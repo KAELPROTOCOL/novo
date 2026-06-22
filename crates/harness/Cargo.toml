@@ -12,3 +12,4 @@ path = "src/main.rs"
 keystone-verifier.workspace = true
 keystone-solver = { path = "../solver" }
 keystone-watcher = { path = "../watcher" }
+hex.workspace = true
