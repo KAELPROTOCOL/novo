@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {stdJson} from "forge-std/StdJson.sol";
+import {CheckpointRegistry} from "../src/CheckpointRegistry.sol";
+import {Settler} from "../src/Settler.sol";
+
+/// @notice Differential tests: the bytes here are produced and self-validated
+/// by the Rust reference (`cargo run --example gen_vectors`). The on-chain
+/// verifier must agree — a valid package survives every challenge and
+/// finalizes; each fraud package is defeated by exactly its matching challenge.
+contract DifferentialTest is Test {
+    using stdJson for string;
+
+    CheckpointRegistry internal registry;
+    Settler internal settler;
+    string internal json;
+    bytes32 internal checkpointId;
+
+    bytes internal script;
+    uint64 internal minSats;
+    uint32 internal confs;
+
+    uint64 internal constant WINDOW = 1000;
+    uint256 internal constant ASSET = 5 ether;
+    uint256 internal constant BOND = 1 ether;
+    address internal constant BENEFICIARY = address(0xBEEF);
+
+    function setUp() public {
+        registry = new CheckpointRegistry(address(this));
+        settler = new Settler(registry, WINDOW);
+
+        json = vm.readFile("test/vectors.json");
+        bytes32 anchorHash = json.readBytes32(".anchorHash");
+        uint32 anchorBits = uint32(json.readUint(".anchorBits"));
+        script = json.readBytes(".script");
+        minSats = uint64(json.readUint(".minAmountSats"));
+        confs = uint32(json.readUint(".requiredConfs"));
+
+        checkpointId = keccak256("regtest-100");
+        registry.setCheckpoint(checkpointId, 100, anchorHash, anchorBits, 0);
+    }
+
+    receive() external payable {}
+
+    // ---- helpers ---------------------------------------------------------
+
+    function _pkg(string memory name) internal view returns (bytes memory) {
+        return json.readBytes(string.concat(".cases.", name, ".package"));
+    }
+
+    function _index(string memory name) internal view returns (uint256) {
+        return uint256(json.readInt(string.concat(".cases.", name, ".headerIndex")));
+    }
+
+    function _openAndClaim(bytes memory package) internal returns (uint256 id) {
+        id = settler.openOrder{value: ASSET}(
+            BENEFICIARY, checkpointId, script, minSats, confs, uint64(block.timestamp + 1 days), BOND
+        );
+        settler.claim{value: BOND}(id, package);
+    }
+
+    // ---- valid path ------------------------------------------------------
+
+    function test_validClaim_survivesEveryChallengeAndFinalizes() public {
+        bytes memory pkg = _pkg("valid");
+        uint256 id = _openAndClaim(pkg);
+
+        // No challenge can find fraud in an honest package.
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        settler.challengePow(id, pkg, 0);
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        settler.challengeLinkage(id, pkg, 0);
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        settler.challengeBits(id, pkg, 0);
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        settler.challengeConfirmations(id, pkg);
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        settler.challengeMerkle(id, pkg);
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        settler.challengePayment(id, pkg, script);
+
+        // Window passes; the asset releases to the beneficiary.
+        vm.warp(block.timestamp + WINDOW + 1);
+        uint256 beforeBal = BENEFICIARY.balance;
+        settler.finalize(id);
+        assertEq(BENEFICIARY.balance, beforeBal + ASSET, "beneficiary paid");
+        assertEq(uint8(settler.statusOf(id)), uint8(Settler.Status.Finalized));
+    }
+
+    // ---- fraud paths: each defeated by its matching challenge ------------
+
+    function _assertDefeated(uint256 id) internal view {
+        // Order reopens and the challenger (this contract) receives the bond.
+        assertEq(uint8(settler.statusOf(id)), uint8(Settler.Status.Open), "reopened");
+    }
+
+    function test_powFraud_defeated() public {
+        bytes memory pkg = _pkg("pow");
+        uint256 id = _openAndClaim(pkg);
+        uint256 balBefore = address(this).balance;
+        settler.challengePow(id, pkg, _index("pow"));
+        assertEq(address(this).balance, balBefore + BOND, "bond to challenger");
+        _assertDefeated(id);
+    }
+
+    function test_linkageFraud_defeated() public {
+        bytes memory pkg = _pkg("linkage");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengeLinkage(id, pkg, _index("linkage"));
+        _assertDefeated(id);
+    }
+
+    function test_bitsFraud_defeated() public {
+        bytes memory pkg = _pkg("bits");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengeBits(id, pkg, _index("bits"));
+        _assertDefeated(id);
+    }
+
+    function test_confirmationsFraud_defeated() public {
+        bytes memory pkg = _pkg("confirmations");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengeConfirmations(id, pkg);
+        _assertDefeated(id);
+    }
+
+    function test_merkleFraud_defeated() public {
+        bytes memory pkg = _pkg("merkle");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengeMerkle(id, pkg);
+        _assertDefeated(id);
+    }
+
+    function test_paymentFraud_defeated() public {
+        bytes memory pkg = _pkg("payment");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengePayment(id, pkg, script);
+        _assertDefeated(id);
+    }
+
+    // ---- a fraud package cannot be defeated by the WRONG challenge -------
+
+    function test_paymentFraud_notCaughtByMerkleChallenge() public {
+        // The payment-fraud package has a valid chain and valid Merkle proof;
+        // only the payment check exposes it. A merkle challenge must fail.
+        bytes memory pkg = _pkg("payment");
+        uint256 id = _openAndClaim(pkg);
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        settler.challengeMerkle(id, pkg);
+    }
+}
