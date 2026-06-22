@@ -1,5 +1,52 @@
 # Changelog
 
+## On-chain retarget + mainnet differential vectors (`feat/onchain-retarget`)
+
+Closes the last `MAINNET-PREREQUISITE` from PR1: full Bitcoin difficulty
+retargeting is now verified on-chain, byte-identically to the Rust oracle.
+
+### T1 — Retarget arithmetic on-chain
+- **`BtcProofLib`:** added `toCompact` (exact mirror of `u256::to_compact`,
+  incl. the top-mantissa-bit shift), `nextTarget` (mirror of
+  `chain::calculate_next_target`: clamp span to `[t/4, t*4]`, scale, cap at
+  `powLimit`; saturating overflow path collapses to `powLimit` as Rust's
+  `mul_u64` does). Replaced `bitsFraud` with a retarget-aware version computing
+  `expected_bits(i)` from the checkpoint context (`bits/time/epochStartTime/
+  height`) + network `RetargetParams` — constant within a period, recomputed on
+  a 2016-block boundary, using `epochStartTime` as the deep period-start scalar.
+- **`Settler`:** network difficulty params are now constructor immutables
+  (`noRetargeting`, `powLimit`, `powTargetTimespan`, `retargetInterval`);
+  `challengeBits` passes the full checkpoint context. The `MAINNET-PREREQUISITE`
+  comment is removed.
+- **Proven by:** `test/BtcMath.t.sol` — `toCompact`/`nextTarget` match the Rust
+  reference on real values (`0x1d00ffff`, `0x1b04864c`, `0x17009d2a`, the
+  block-2016 clamp, on-target, and faster-blocks cases).
+
+### T2 — Mainnet differential vectors crossing a retarget boundary
+- **`gen_vectors`:** a `mainnet` section with a checkpoint at height 2015
+  (`epochStartTime` = genesis time = start of the period ending at 2016,
+  `bits/time` real, 11 real `recentTimestamps`); payment = the single coinbase
+  of block 2016. Two cases, **self-validated by the oracle before serialization**:
+  `valid_retarget` (correct boundary bits ⇒ `verify_claim` `Ok`) and
+  `forged_retarget_bits` (wrong boundary bits ⇒ `Chain(WrongBits)`). The package
+  carries ~3 headers, not 2016 — the deep period-start enters as a checkpoint
+  scalar.
+- **`test/Differential.t.sol`:** a mainnet-configured `Settler`
+  (`noRetargeting = false`, mainnet `powLimit`); `test_validRetarget_finalizes`
+  (survives `challengeBits` and finalizes) and `test_forgedRetargetBits_defeated`
+  (defeated by `challengeBits` at the boundary index).
+- **`tests/real_chain.rs`:** `mainnet_retarget_claim_valid_and_forged` — the Rust
+  side of the same differential on real headers.
+
+### T3 — Docs
+- README parity table: difficulty row is now `✅ (full retarget)` on-chain; the
+  retarget "remaining blocker" paragraph is replaced — remaining mainnet
+  blockers are operational (production params, audit, v1.1 P2TR binding).
+
+### Scope held
+Harness/e2e remain on regtest (`no_retargeting`) and green. No
+secp256k1/taproot added. Suite: Rust + Foundry green, clippy `-D warnings` clean.
+
 ## PR1 review fixes (`fix/pr1-review`)
 
 Mother-rule held throughout: the Rust reference (`crates/verifier`) is the

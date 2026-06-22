@@ -39,7 +39,7 @@ contract EndToEndTest is Test {
 
     function setUp() public {
         registry = new CheckpointRegistry(address(this));
-        settler = new Settler(registry, WINDOW);
+        settler = new Settler(registry, WINDOW, true, 0, 1209600, 2016);
 
         json = vm.readFile("test/vectors.json");
         cp = keccak256("anchor");

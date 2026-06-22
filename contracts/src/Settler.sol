@@ -59,6 +59,13 @@ contract Settler {
     /// @notice Seconds a claim must survive challenges before it can finalize.
     uint64 public immutable challengeWindow;
 
+    // Network difficulty parameters (mirror of the Rust `Params`), used by the
+    // retarget-aware difficulty challenge. For regtest: noRetargeting = true.
+    bool public immutable noRetargeting;
+    uint256 public immutable powLimit;
+    uint64 public immutable powTargetTimespan;
+    uint32 public immutable retargetInterval;
+
     uint256 public nextOrderId;
     mapping(uint256 => Order) public orders;
     /// @notice Enforces "unique address per order": a scriptPubKey can anchor
@@ -100,9 +107,20 @@ contract Settler {
     error ScriptMismatch();
     error TransferFailed();
 
-    constructor(CheckpointRegistry registry_, uint64 challengeWindow_) {
+    constructor(
+        CheckpointRegistry registry_,
+        uint64 challengeWindow_,
+        bool noRetargeting_,
+        uint256 powLimit_,
+        uint64 powTargetTimespan_,
+        uint32 retargetInterval_
+    ) {
         registry = registry_;
         challengeWindow = challengeWindow_;
+        noRetargeting = noRetargeting_;
+        powLimit = powLimit_;
+        powTargetTimespan = powTargetTimespan_;
+        retargetInterval = retargetInterval_;
     }
 
     /// @notice Current lifecycle status of an order.
@@ -206,15 +224,18 @@ contract Settler {
         _defeatClaim(orderId, 1);
     }
 
-    // MAINNET-PREREQUISITE: on-chain retarget. challengeBits assumes difficulty
-    // is constant (the checkpoint's bits), which holds for regtest
-    // (no_retargeting) and within a single mainnet difficulty period. Verifying
-    // the full 2016-block retarget on-chain — already implemented in the Rust
-    // reference — is required before mainnet, then differentially tested here.
+    /// @notice Defeat a claim whose header `headerIndex` carries the wrong
+    ///         difficulty. Computes the expected `nBits` with the full retarget
+    ///         rule (constant within a period, recomputed on a 2016-block
+    ///         boundary), so this holds across mainnet difficulty changes.
     function challengeBits(uint256 orderId, bytes calldata package, uint256 headerIndex) external {
         Order storage o = _requireChallengeable(orderId, package);
-        uint32 expectedBits = registry.get(o.checkpointId).bits;
-        if (!package.bitsFraud(headerIndex, expectedBits)) revert NoFraudProven();
+        CheckpointRegistry.Checkpoint memory cp = registry.get(o.checkpointId);
+        BtcProofLib.ChainCtx memory ctx =
+            BtcProofLib.ChainCtx(cp.height, cp.bits, cp.time, cp.epochStartTime);
+        BtcProofLib.RetargetParams memory p =
+            BtcProofLib.RetargetParams(noRetargeting, powLimit, powTargetTimespan, retargetInterval);
+        if (!package.bitsFraud(headerIndex, ctx, p)) revert NoFraudProven();
         _defeatClaim(orderId, 2);
     }
 

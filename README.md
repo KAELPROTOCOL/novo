@@ -86,20 +86,20 @@ high-value fraud proofs that mirror it. Parity status today:
 |-------------------------------|:----------------:|:-------------------:|
 | Header proof-of-work          | ✅               | ✅ (`challengePow`) |
 | Header linkage                | ✅               | ✅ (`challengeLinkage`) |
-| Difficulty / `nBits`          | ✅ (full retarget) | ⚠️ fixed-target only (`challengeBits`) |
+| Difficulty / `nBits`          | ✅ (full retarget) | ✅ (full retarget, `challengeBits`) |
 | Confirmation depth            | ✅               | ✅ (`challengeConfirmations`) |
 | Merkle inclusion + shape (CVE-2012-2459) | ✅    | ✅ (`challengeMerkle`) |
 | Transaction canonicity (legacy txid pre-image) | ✅ | ✅ (via `challengeMerkle`) |
 | Payment amount + address      | ✅               | ✅ (`challengePayment`) |
 | Median-time-past              | ✅               | ✅ (`challengeTimestamp`) |
 
-**⚠️ is the one remaining deployment blocker for mainnet, stated plainly:** the
-on-chain difficulty check enforces a fixed target (correct for regtest's
-no-retargeting rule, and within a single mainnet difficulty period). The full
-mainnet 2016-block retarget — already implemented in the Rust reference — must
-be verified on-chain, and then differentially tested here, before any mainnet
-value is at stake. It is intentionally out of this regtest-first slice and is
-marked `MAINNET-PREREQUISITE` in `Settler.challengeBits`.
+The full mainnet 2016-block **retarget is now verified on-chain** and tested
+differentially against the reference on real mainnet headers crossing the
+height-2016 boundary (`valid_retarget` / `forged_retarget_bits` vectors). The
+remaining mainnet blockers are no longer about consensus parsing — they are the
+operational ones stated elsewhere in this README: production parameter
+calibration, an external cryptographer's audit, and the v1.1 debt of the
+cryptographic address↔order binding (P2TR/BIP86, see `OrderParams`).
 
 ---
 

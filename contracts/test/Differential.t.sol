@@ -22,6 +22,16 @@ contract DifferentialTest is Test {
     uint64 internal minSats;
     uint32 internal confs;
 
+    // Mainnet retarget fixture: a Settler configured with mainnet difficulty
+    // params (no_retargeting = false) and the mainnet checkpoint at height 2015.
+    Settler internal mSettler;
+    bytes32 internal mCp;
+    bytes internal mScript;
+    uint64 internal mMinSats;
+    uint32 internal mConfs;
+    uint256 internal constant MAINNET_POW_LIMIT =
+        0x00000000FFFF0000000000000000000000000000000000000000000000000000;
+
     uint64 internal constant WINDOW = 1000;
     uint256 internal constant ASSET = 5 ether;
     uint256 internal constant BOND = 1 ether;
@@ -29,7 +39,7 @@ contract DifferentialTest is Test {
 
     function setUp() public {
         registry = new CheckpointRegistry(address(this));
-        settler = new Settler(registry, WINDOW);
+        settler = new Settler(registry, WINDOW, true, 0, 1209600, 2016);
 
         json = vm.readFile("test/vectors.json");
         bytes32 anchorHash = json.readBytes32(".anchorHash");
@@ -46,15 +56,42 @@ contract DifferentialTest is Test {
             anchorBits,
             uint32(json.readUint(".anchorTime")),
             uint32(json.readUint(".epochStartTime")),
-            _recents()
+            _recents(".recentTimestamps")
         );
+
+        // Mainnet retarget setup.
+        mSettler = new Settler(registry, WINDOW, false, MAINNET_POW_LIMIT, 1209600, 2016);
+        mCp = keccak256("mainnet-2015");
+        registry.setCheckpoint(
+            mCp,
+            uint32(json.readUint(".mainnet.anchorHeight")),
+            json.readBytes32(".mainnet.anchorHash"),
+            uint32(json.readUint(".mainnet.anchorBits")),
+            uint32(json.readUint(".mainnet.anchorTime")),
+            uint32(json.readUint(".mainnet.epochStartTime")),
+            _recents(".mainnet.recentTimestamps")
+        );
+        mScript = json.readBytes(".mainnet.script");
+        mMinSats = uint64(json.readUint(".mainnet.minAmountSats"));
+        mConfs = uint32(json.readUint(".mainnet.requiredConfs"));
     }
 
-    function _recents() internal view returns (uint32[11] memory r) {
-        uint256[] memory a = json.readUintArray(".recentTimestamps");
+    function _recents(string memory path) internal view returns (uint32[11] memory r) {
+        uint256[] memory a = json.readUintArray(path);
         for (uint256 i = 0; i < 11; i++) {
             r[i] = uint32(a[i]);
         }
+    }
+
+    function _mpkg(string memory name) internal view returns (bytes memory) {
+        return json.readBytes(string.concat(".mainnet.cases.", name, ".package"));
+    }
+
+    function _mainnetOpenClaim(bytes memory pkg) internal returns (uint256 id) {
+        id = mSettler.openOrder{value: ASSET}(
+            BENEFICIARY, mCp, mScript, mMinSats, mConfs, uint64(block.timestamp + 1 days), BOND
+        );
+        mSettler.claim{value: BOND}(id, pkg);
     }
 
     receive() external payable {}
@@ -212,5 +249,31 @@ contract DifferentialTest is Test {
         uint256 id = _openAndClaim(pkg);
         vm.expectRevert(Settler.NoFraudProven.selector);
         settler.challengeTimestamp(id, pkg, 0);
+    }
+
+    // ---- mainnet on-chain retarget (crossing the height-2016 boundary) ----
+
+    function test_validRetarget_finalizes() public {
+        // Real mainnet chain across the 2016 boundary, boundary header carrying
+        // the correct (retargeted) bits. challengeBits must find no fraud, and
+        // the order finalizes.
+        bytes memory pkg = _mpkg("valid_retarget");
+        uint256 id = _mainnetOpenClaim(pkg);
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        mSettler.challengeBits(id, pkg, 0);
+
+        vm.warp(block.timestamp + WINDOW + 1);
+        uint256 beforeBal = BENEFICIARY.balance;
+        mSettler.finalize(id);
+        assertEq(BENEFICIARY.balance, beforeBal + ASSET, "retarget claim settles");
+    }
+
+    function test_forgedRetargetBits_defeated() public {
+        // Same chain, boundary header with wrong bits -> defeated by the
+        // on-chain retarget computation in challengeBits at the boundary index.
+        bytes memory pkg = _mpkg("forged_retarget_bits");
+        uint256 id = _mainnetOpenClaim(pkg);
+        mSettler.challengeBits(id, pkg, uint256(json.readInt(".mainnet.cases.forged_retarget_bits.headerIndex")));
+        assertEq(uint8(mSettler.statusOf(id)), uint8(Settler.Status.Open), "forged retarget defeated");
     }
 }

@@ -28,7 +28,7 @@ contract SettlerTest is Test {
 
     function setUp() public {
         registry = new CheckpointRegistry(address(this));
-        settler = new Settler(registry, WINDOW);
+        settler = new Settler(registry, WINDOW, true, 0, 1209600, 2016);
         cp = keccak256("cp");
         uint32[11] memory recents; // zeros: these tests don't exercise MTP
         registry.setCheckpoint(cp, 100, bytes32(uint256(1)), 0x207fffff, 0, 0, recents);

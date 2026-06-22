@@ -20,8 +20,31 @@ pragma solidity ^0.8.28;
 library BtcProofLib {
     uint256 internal constant HEADER_SIZE = 80;
 
+    // Well-known consensus constants, exposed for callers configuring a Settler.
+    uint256 internal constant MAINNET_POW_LIMIT =
+        0x00000000FFFF0000000000000000000000000000000000000000000000000000;
+    uint64 internal constant TARGET_TIMESPAN = 14 * 24 * 60 * 60; // 1_209_600 s
+    uint32 internal constant RETARGET_INTERVAL = 2016;
+
     error MalformedPackage();
     error HeaderIndexOOB();
+
+    /// Checkpoint context needed to compute the expected difficulty of a header
+    /// (mirrors the fields the Rust `Walker` carries forward).
+    struct ChainCtx {
+        uint256 cpHeight;
+        uint32 cpBits;
+        uint32 cpTime;
+        uint32 cpEpochStart; // timestamp of the first block of the checkpoint's epoch
+    }
+
+    /// Network difficulty parameters (mirror of the Rust `Params`).
+    struct RetargetParams {
+        bool noRetargeting;
+        uint256 powLimit;
+        uint64 powTargetTimespan;
+        uint32 retargetInterval;
+    }
 
     // --------------------------------------------------------------------- //
     //  Package field locator                                                //
@@ -105,14 +128,51 @@ library BtcProofLib {
     ///      checkpoint value, which catches forged low-difficulty chains. The
     ///      mainnet retarget rule is implemented in the Rust reference and is
     ///      required before mainnet deployment.
-    function bitsFraud(bytes calldata pkg, uint256 i, uint32 expectedBits)
+    /// @notice True if header `i` carries a difficulty other than the one the
+    ///         retarget rules require for its height. Mirrors the Rust
+    ///         `Walker::expected_bits`: difficulty is unchanged within a period
+    ///         and recomputed (full 2016-block retarget) on a period boundary.
+    function bitsFraud(bytes calldata pkg, uint256 i, ChainCtx memory ctx, RetargetParams memory p)
         internal
         pure
         returns (bool)
     {
         Located memory l = locate(pkg);
         if (i >= l.numHeaders) revert HeaderIndexOOB();
-        return _bits(_header(pkg, l, i)) != expectedBits;
+        return _bits(_header(pkg, l, i)) != _expectedBits(pkg, l, i, ctx, p);
+    }
+
+    /// @dev Expected `nBits` of header `i`, given the checkpoint context.
+    function _expectedBits(
+        bytes calldata pkg,
+        Located memory l,
+        uint256 i,
+        ChainCtx memory ctx,
+        RetargetParams memory p
+    ) private pure returns (uint32) {
+        if (p.noRetargeting) return ctx.cpBits;
+
+        uint256 height = ctx.cpHeight + 1 + i;
+        // Difficulty in force = predecessor's bits (checkpoint for i == 0).
+        uint32 oldBits = (i == 0) ? ctx.cpBits : _bits(_header(pkg, l, i - 1));
+        if (height % p.retargetInterval != 0) {
+            return oldBits;
+        }
+
+        // Period boundary: recompute. last = block H-1, start = block H-interval.
+        uint32 lastTime = (i == 0) ? ctx.cpTime : _time(_header(pkg, l, i - 1));
+        uint256 startHeight = height - p.retargetInterval;
+        uint32 startTime;
+        if (startHeight <= ctx.cpHeight) {
+            // First boundary after the checkpoint: the period start lies at or
+            // before the checkpoint, carried as the scalar `cpEpochStart`.
+            startTime = ctx.cpEpochStart;
+        } else {
+            startTime = _time(_header(pkg, l, startHeight - ctx.cpHeight - 1));
+        }
+        uint64 actual = uint64(lastTime) - uint64(startTime); // Bitcoin's 2015-interval span
+        uint256 next = nextTarget(targetFromBits(oldBits), actual, p.powTargetTimespan, p.powLimit);
+        return toCompact(next);
     }
 
     /// @notice True if header `i`'s timestamp does not exceed its median-time-past
@@ -225,6 +285,52 @@ library BtcProofLib {
         uint256 shift = 8 * (exponent - 3);
         if (shift >= 256) return 0; // would overflow: treat as invalid
         return mantissa << shift;
+    }
+
+    /// @dev Encode a target as Bitcoin compact `nBits` — exact mirror of the
+    ///      Rust `u256::to_compact`, including the "top mantissa bit set ⇒ shift
+    ///      one byte up and bump the size" adjustment.
+    function toCompact(uint256 target) internal pure returns (uint32) {
+        if (target == 0) return 0;
+        uint256 size = (_bitLength(target) + 7) / 8;
+        uint256 compact = (size <= 3) ? (target << (8 * (3 - size))) : (target >> (8 * (size - 3)));
+        if (compact & 0x00800000 != 0) {
+            compact >>= 8;
+            size += 1;
+        }
+        return uint32(compact | (size << 24));
+    }
+
+    /// @dev Bitcoin's retarget — exact mirror of `chain.rs::calculate_next_target`:
+    ///      clamp the realized span to [timespan/4, timespan*4], scale the old
+    ///      target by it, then cap at `powLimit`. On a (pathological) >256-bit
+    ///      product the Rust `mul_u64` saturates to MAX, which the cap then pulls
+    ///      down to `powLimit`; we reproduce that outcome directly.
+    function nextTarget(uint256 oldTarget, uint64 actualTimespan, uint64 timespan, uint256 powLimit)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 lo = timespan / 4;
+        uint256 hi = uint256(timespan) * 4;
+        uint256 clamped = actualTimespan < lo ? lo : (actualTimespan > hi ? hi : actualTimespan);
+
+        uint256 next;
+        if (clamped != 0 && oldTarget > type(uint256).max / clamped) {
+            next = powLimit; // overflow path: Rust saturates to MAX, cap ⇒ powLimit
+        } else {
+            next = (oldTarget * clamped) / timespan;
+            if (next > powLimit) next = powLimit;
+        }
+        return next;
+    }
+
+    /// @dev Number of significant bits (0 for zero).
+    function _bitLength(uint256 x) private pure returns (uint256 n) {
+        while (x > 0) {
+            n++;
+            x >>= 1;
+        }
     }
 
     /// @dev A block hash is little-endian; its numeric value is the reverse.

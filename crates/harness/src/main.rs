@@ -332,9 +332,17 @@ fn main() {
     println!("[setup] anvil up; deploying contracts...");
 
     let registry = forge_create("src/CheckpointRegistry.sol:CheckpointRegistry", &[OWNER]);
+    // Regtest params: no retargeting (so challengeBits checks constant bits).
     let settler = forge_create(
         "src/Settler.sol:Settler",
-        &[registry.as_str(), &WINDOW_SECS.to_string()],
+        &[
+            registry.as_str(),
+            &WINDOW_SECS.to_string(),
+            "true",
+            "0",
+            "1209600",
+            "2016",
+        ],
     );
     println!("[setup] registry={registry}  settler={settler}");
 
