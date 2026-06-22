@@ -11,8 +11,12 @@ pragma solidity ^0.8.28;
 ///      `ProofPackage::encode` (all length prefixes big-endian u32):
 ///        u32 numHeaders | [80]*n | u32 paymentBlockIndex |
 ///        u32 txLen | txBytes | u32 merkleIndex | u32 numSiblings | [32]*s
-///      `txBytes` is the legacy (txid-preimage) serialization, so the txid is
-///      simply dsha256(txBytes) and SegWit witnesses never appear here.
+///      `txBytes` MUST be the legacy (txid-preimage) serialization, so the txid
+///      is simply dsha256(txBytes). A package that puts SegWit *wire* bytes
+///      (marker/flag/witness) in `txBytes` hashes to the wtxid, not the txid,
+///      so it fails to reproduce the Merkle root and is defeated by
+///      `challengeMerkle`. (The Rust reference rejects it one step earlier, as
+///      a non-canonical transaction.)
 library BtcProofLib {
     uint256 internal constant HEADER_SIZE = 80;
 
@@ -30,6 +34,7 @@ library BtcProofLib {
         uint256 txOff;
         uint256 txLen;
         uint256 merkleIndex;
+        uint256 totalTransactions;
         uint256 numSiblings;
         uint256 sibOff; // offset of first sibling byte
     }
@@ -55,6 +60,8 @@ library BtcProofLib {
         if (o + 8 > pkg.length) revert MalformedPackage();
 
         l.merkleIndex = _u32(pkg, o);
+        o += 4;
+        l.totalTransactions = _u32(pkg, o);
         o += 4;
         l.numSiblings = _u32(pkg, o);
         o += 4;
@@ -108,6 +115,34 @@ library BtcProofLib {
         return _bits(_header(pkg, l, i)) != expectedBits;
     }
 
+    /// @notice True if header `i`'s timestamp does not exceed its median-time-past
+    ///         (the median of the 11 preceding block timestamps). The window is
+    ///         reconstructed from the checkpoint's recent timestamps for heights
+    ///         at or below the checkpoint, and from the package's own headers
+    ///         above it — exactly as the Rust reference seeds it.
+    function timestampFraud(bytes calldata pkg, uint256 i, uint32[11] memory recents)
+        internal
+        pure
+        returns (bool)
+    {
+        Located memory l = locate(pkg);
+        if (i >= l.numHeaders) revert HeaderIndexOOB();
+
+        // Window of the 11 timestamps preceding header i. For position j, the
+        // height is (checkpoint_height + i + j - 10); if i+j <= 10 it is a
+        // checkpoint recent (index i+j), otherwise package header (i+j-11).
+        uint32[11] memory window;
+        for (uint256 j = 0; j < 11; j++) {
+            if (i + j <= 10) {
+                window[j] = recents[i + j];
+            } else {
+                window[j] = _time(_header(pkg, l, i + j - 11));
+            }
+        }
+        uint32 mtp = _median11(window);
+        return _time(_header(pkg, l, i)) <= mtp;
+    }
+
     /// @notice True if the payment block is not buried under `requiredConfs`.
     function confirmationsFraud(bytes calldata pkg, uint32 requiredConfs)
         internal
@@ -120,18 +155,39 @@ library BtcProofLib {
     }
 
     /// @notice True if the Merkle proof does not place the payment tx under the
-    ///         payment block's committed root.
+    ///         payment block's committed root. Also true if the proof's shape is
+    ///         invalid for the block's transaction count, or its odd-node
+    ///         duplication is forged (CVE-2012-2459 class) — these are fraud,
+    ///         not just a root mismatch.
     function merkleFraud(bytes calldata pkg) internal pure returns (bool) {
         Located memory l = locate(pkg);
+
+        // Shape guards, mirroring the Rust reference.
+        if (l.merkleIndex >= l.totalTransactions) return true;
+        if (l.numSiblings != _depthFor(l.totalTransactions)) return true;
+
         bytes32 node = dsha256(pkg[l.txOff:l.txOff + l.txLen]); // txid
         uint256 idx = l.merkleIndex;
+        uint256 width = l.totalTransactions;
         for (uint256 k = 0; k < l.numSiblings; k++) {
             bytes32 sib = _bytes32(pkg, l.sibOff + k * 32);
+            // The last node of an odd-width level must be hashed with itself.
+            bool lastOfOdd = (idx == width - 1) && (width % 2 == 1);
+            if (lastOfOdd && sib != node) return true;
             node = (idx & 1 == 0) ? _hashPair(node, sib) : _hashPair(sib, node);
             idx >>= 1;
+            width = (width + 1) / 2;
         }
         bytes32 root = _merkleRoot(_header(pkg, l, l.paymentBlockIndex));
         return node != root;
+    }
+
+    /// @dev Tree depth implied by a transaction count: ceil-halvings to reach 1.
+    function _depthFor(uint256 n) private pure returns (uint256 d) {
+        while (n > 1) {
+            n = (n + 1) / 2;
+            d++;
+        }
     }
 
     /// @notice True if the payment tx has no output paying at least
@@ -218,6 +274,25 @@ library BtcProofLib {
     function _bits(bytes calldata h) private pure returns (uint32) {
         // bytes 72..76, little-endian.
         return _u32le(h, 72);
+    }
+
+    function _time(bytes calldata h) private pure returns (uint32) {
+        // bytes 68..72, little-endian.
+        return _u32le(h, 68);
+    }
+
+    /// @dev Median of 11 values (insertion sort, then middle element).
+    function _median11(uint32[11] memory v) private pure returns (uint32) {
+        for (uint256 a = 1; a < 11; a++) {
+            uint32 key = v[a];
+            uint256 b = a;
+            while (b > 0 && v[b - 1] > key) {
+                v[b] = v[b - 1];
+                b--;
+            }
+            v[b] = key;
+        }
+        return v[5];
     }
 
     // --------------------------------------------------------------------- //

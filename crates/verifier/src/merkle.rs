@@ -2,8 +2,15 @@
 //!
 //! Bitcoin's tree hashes pairs of `txid`s with `sha256d`; when a level has an
 //! odd number of nodes the last is duplicated. A proof is the list of sibling
-//! hashes from the leaf up to the root, plus the leaf's index, which tells us
-//! at each step whether our running hash is the left or right child.
+//! hashes from the leaf up to the root, plus the leaf's index and the block's
+//! total transaction count.
+//!
+//! `total_transactions` is load-bearing for security, not convenience: without
+//! it a prover can forge a tree of the wrong shape (the CVE-2012-2459 class) or
+//! abuse the 64-byte-leaf ambiguity. With it we can (a) require the proof have
+//! exactly the depth the transaction count implies, and (b) enforce that the
+//! odd-node duplication is the canonical "hash with itself", not an attacker-
+//! chosen sibling.
 
 use crate::hash::{merkle_parent, Hash256};
 
@@ -11,6 +18,8 @@ use crate::hash::{merkle_parent, Hash256};
 pub struct MerkleProof {
     /// Position of the proven transaction within the block (0-based).
     pub tx_index: u32,
+    /// Total number of transactions in the block (fixes the tree's shape).
+    pub total_transactions: u32,
     /// Sibling hashes from the leaf level upward.
     pub siblings: Vec<Hash256>,
 }
@@ -23,28 +32,73 @@ pub enum MerkleError {
         expected: Hash256,
     },
     #[error("transaction index {index} out of range for a block with {tx_count} transactions")]
-    IndexOutOfRange { index: u32, tx_count: usize },
+    IndexOutOfRange { index: u32, tx_count: u32 },
+    #[error("Merkle proof has the wrong shape for {tx_count} transactions (expected depth {expected}, got {got})")]
+    BadShape {
+        tx_count: u32,
+        expected: usize,
+        got: usize,
+    },
+    #[error(
+        "forged odd-node duplication: the last node of an odd level must be hashed with itself"
+    )]
+    ForgedDuplicate,
+}
+
+/// Tree depth implied by a transaction count: the number of `ceil`-halvings
+/// needed to reduce it to a single root.
+fn depth_for(mut n: u32) -> usize {
+    let mut d = 0;
+    while n > 1 {
+        n = n.div_ceil(2);
+        d += 1;
+    }
+    d
 }
 
 impl MerkleProof {
-    /// Recompute the Merkle root implied by this proof and a given leaf `txid`.
-    pub fn compute_root(&self, txid: Hash256) -> Hash256 {
-        let mut hash = txid;
-        let mut index = self.tx_index;
+    /// Recompute the Merkle root implied by this proof and a given leaf `txid`,
+    /// rejecting any proof whose shape or odd-node duplication is invalid.
+    pub fn compute_root(&self, txid: Hash256) -> Result<Hash256, MerkleError> {
+        if self.tx_index >= self.total_transactions {
+            return Err(MerkleError::IndexOutOfRange {
+                index: self.tx_index,
+                tx_count: self.total_transactions,
+            });
+        }
+        let expected = depth_for(self.total_transactions);
+        if self.siblings.len() != expected {
+            return Err(MerkleError::BadShape {
+                tx_count: self.total_transactions,
+                expected,
+                got: self.siblings.len(),
+            });
+        }
+
+        let mut node = txid;
+        let mut index = self.tx_index as u64;
+        let mut width = self.total_transactions as u64;
         for sibling in &self.siblings {
-            hash = if index & 1 == 0 {
-                merkle_parent(&hash, sibling)
+            // The last node of an odd-width level is duplicated: the only
+            // legitimate sibling is the node itself.
+            let last_of_odd_level = index == width - 1 && width % 2 == 1;
+            if last_of_odd_level && *sibling != node {
+                return Err(MerkleError::ForgedDuplicate);
+            }
+            node = if index & 1 == 0 {
+                merkle_parent(&node, sibling)
             } else {
-                merkle_parent(sibling, &hash)
+                merkle_parent(sibling, &node)
             };
             index >>= 1;
+            width = width.div_ceil(2);
         }
-        hash
+        Ok(node)
     }
 
     /// Verify that `txid` is committed under `expected_root` at `tx_index`.
     pub fn verify(&self, txid: Hash256, expected_root: Hash256) -> Result<(), MerkleError> {
-        let computed = self.compute_root(txid);
+        let computed = self.compute_root(txid)?;
         if computed == expected_root {
             Ok(())
         } else {
@@ -61,7 +115,7 @@ impl MerkleProof {
         if index as usize >= txids.len() {
             return Err(MerkleError::IndexOutOfRange {
                 index,
-                tx_count: txids.len(),
+                tx_count: txids.len() as u32,
             });
         }
         let mut siblings = Vec::new();
@@ -69,8 +123,8 @@ impl MerkleProof {
         let mut idx = index as usize;
         while level.len() > 1 {
             let sib = if idx & 1 == 0 {
-                // We are the left child; sibling is the next node, or a
-                // duplicate of ourselves if we are the odd last node.
+                // Left child: the next node, or a duplicate of ourselves when
+                // we are the odd last node (canonical Bitcoin duplication).
                 if idx + 1 < level.len() {
                     level[idx + 1]
                 } else {
@@ -85,6 +139,7 @@ impl MerkleProof {
         }
         Ok(MerkleProof {
             tx_index: index,
+            total_transactions: txids.len() as u32,
             siblings,
         })
     }
@@ -129,12 +184,24 @@ mod tests {
     }
 
     #[test]
+    fn depth_matches_known_counts() {
+        assert_eq!(depth_for(1), 0);
+        assert_eq!(depth_for(2), 1);
+        assert_eq!(depth_for(3), 2);
+        assert_eq!(depth_for(4), 2);
+        assert_eq!(depth_for(5), 3);
+        assert_eq!(depth_for(7), 3);
+        assert_eq!(depth_for(8), 3);
+        assert_eq!(depth_for(9), 4);
+    }
+
+    #[test]
     fn single_leaf_root_is_the_leaf() {
         let l = leaves(1);
         assert_eq!(merkle_root(&l).unwrap(), l[0]);
-        // Proof has no siblings; root == leaf.
         let p = MerkleProof::generate(&l, 0).unwrap();
         assert!(p.siblings.is_empty());
+        assert_eq!(p.total_transactions, 1);
         assert!(p.verify(l[0], l[0]).is_ok());
     }
 
@@ -157,7 +224,6 @@ mod tests {
         let l = leaves(8);
         let root = merkle_root(&l).unwrap();
         let proof = MerkleProof::generate(&l, 3).unwrap();
-        // Verifying a different leaf at index 3 must fail.
         assert!(proof.verify(l[4], root).is_err());
     }
 
@@ -176,6 +242,33 @@ mod tests {
         assert!(matches!(
             MerkleProof::generate(&l, 4),
             Err(MerkleError::IndexOutOfRange { index: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn wrong_depth_is_bad_shape() {
+        // 8 txs implies depth 3; a proof claiming 2 siblings is malformed.
+        let l = leaves(8);
+        let mut proof = MerkleProof::generate(&l, 0).unwrap();
+        proof.siblings.pop();
+        assert!(matches!(
+            proof.verify(l[0], merkle_root(&l).unwrap()),
+            Err(MerkleError::BadShape { .. })
+        ));
+    }
+
+    #[test]
+    fn forged_odd_duplicate_is_rejected() {
+        // 3 leaves: index 2 is the odd last node at level 0; its level-0 sibling
+        // must equal itself. Substituting any other hash is a forged duplicate.
+        let l = leaves(3);
+        let root = merkle_root(&l).unwrap();
+        let mut proof = MerkleProof::generate(&l, 2).unwrap();
+        assert_eq!(proof.siblings[0], l[2]); // canonical: duplicate of itself
+        proof.siblings[0] = sha256d(&[0xff]); // forge it
+        assert!(matches!(
+            proof.verify(l[2], root),
+            Err(MerkleError::ForgedDuplicate)
         ));
     }
 }

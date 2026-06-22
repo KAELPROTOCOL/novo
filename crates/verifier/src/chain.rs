@@ -35,14 +35,22 @@ pub struct Checkpoint {
 pub enum ChainError {
     #[error("header {height} invalid: {source}")]
     Header { height: u32, source: HeaderError },
-    #[error("header {height} does not link to previous block (expected prev {expected}, got {got})")]
+    #[error(
+        "header {height} does not link to previous block (expected prev {expected}, got {got})"
+    )]
     BadLinkage {
         height: u32,
         expected: Hash256,
         got: Hash256,
     },
-    #[error("header {height} has wrong difficulty: expected nBits {expected:#010x}, got {got:#010x}")]
-    WrongBits { height: u32, expected: u32, got: u32 },
+    #[error(
+        "header {height} has wrong difficulty: expected nBits {expected:#010x}, got {got:#010x}"
+    )]
+    WrongBits {
+        height: u32,
+        expected: u32,
+        got: u32,
+    },
     #[error("header {height} timestamp {time} is not greater than median-time-past {mtp}")]
     TimeTooOld { height: u32, time: u32, mtp: u32 },
 }
@@ -235,5 +243,14 @@ mod tests {
     fn median_of_eleven() {
         let ts = [10u32, 1, 5, 9, 3, 7, 11, 2, 8, 4, 6];
         assert_eq!(median_time_past(&ts), 6);
+    }
+
+    #[test]
+    fn regtest_never_retargets_within_alpha_scope() {
+        // The alpha (and the differential vectors / harness) run on regtest,
+        // which never retargets — so the contract's constant-difficulty
+        // `challengeBits` assumption is always valid here, and the full mainnet
+        // retarget rule (a MAINNET-PREREQUISITE) is never exercised in scope.
+        assert!(Params::regtest().no_retargeting);
     }
 }

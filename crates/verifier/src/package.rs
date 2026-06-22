@@ -14,8 +14,9 @@
 //!   [80] * num_headers       contiguous block headers, headers[0] builds on the anchor
 //!   u32  payment_block_index  index into headers of the block containing the payment
 //!   u32  tx_len
-//!   [tx_len]                  the payment transaction, exact wire bytes
+//!   [tx_len]                  the payment transaction, legacy (txid-preimage) bytes
 //!   u32  merkle_tx_index      position of the payment tx within its block
+//!   u32  total_transactions   transaction count of the payment block (fixes shape)
 //!   u32  num_siblings
 //!   [32] * num_siblings       Merkle proof siblings, leaf level upward
 //! ```
@@ -60,6 +61,7 @@ impl ProofPackage {
         out.extend_from_slice(&(self.tx_bytes.len() as u32).to_be_bytes());
         out.extend_from_slice(&self.tx_bytes);
         out.extend_from_slice(&self.merkle.tx_index.to_be_bytes());
+        out.extend_from_slice(&self.merkle.total_transactions.to_be_bytes());
         out.extend_from_slice(&(self.merkle.siblings.len() as u32).to_be_bytes());
         for s in &self.merkle.siblings {
             out.extend_from_slice(&s.0);
@@ -78,9 +80,8 @@ impl ProofPackage {
         // capacity to what the remaining bytes could actually hold (each header
         // is 80 bytes). A lying prefix then fails on `take`, not on a giant
         // allocation.
-        let mut headers = Vec::with_capacity(
-            (num_headers as usize).min(r.remaining() / BlockHeader::SIZE),
-        );
+        let mut headers =
+            Vec::with_capacity((num_headers as usize).min(r.remaining() / BlockHeader::SIZE));
         for _ in 0..num_headers {
             let raw = r.take(BlockHeader::SIZE)?;
             headers.push(BlockHeader::parse(raw)?);
@@ -89,6 +90,7 @@ impl ProofPackage {
         let tx_len = read_u32_be(&mut r)? as usize;
         let tx_bytes = r.take(tx_len)?.to_vec();
         let merkle_tx_index = read_u32_be(&mut r)?;
+        let total_transactions = read_u32_be(&mut r)?;
         let num_siblings = read_u32_be(&mut r)?;
         let mut siblings = Vec::with_capacity((num_siblings as usize).min(r.remaining() / 32));
         for _ in 0..num_siblings {
@@ -102,6 +104,7 @@ impl ProofPackage {
             tx_bytes,
             merkle: MerkleProof {
                 tx_index: merkle_tx_index,
+                total_transactions,
                 siblings,
             },
         })
@@ -113,7 +116,19 @@ impl ProofPackage {
         keccak256(&self.encode())
     }
 
-    /// Parse the payment transaction from its stored bytes.
+    /// The payment txid as the Merkle tree commits it: `sha256d(tx_bytes)`.
+    ///
+    /// This is byte-for-byte what the contract computes (`dsha256(txBytes)`),
+    /// which is *only* correct when `tx_bytes` is the legacy (witness-stripped)
+    /// serialization — the txid pre-image. Canonicity is enforced separately in
+    /// [`crate::fraud::verify_claim`]; this function never strips a witness, so
+    /// the two implementations cannot diverge on the Merkle leaf.
+    pub fn payment_txid(&self) -> Hash256 {
+        crate::hash::sha256d(&self.tx_bytes)
+    }
+
+    /// Parse the payment transaction from its stored bytes (for output scanning
+    /// and the canonicity check — not for deriving the txid).
     pub fn payment_tx(&self) -> Result<Transaction, TxError> {
         Transaction::parse(&self.tx_bytes)
     }
@@ -156,7 +171,10 @@ mod tests {
     fn commitment_is_deterministic_and_sensitive() {
         let pkg = sample_package();
         let c1 = pkg.commitment();
-        assert_eq!(c1, ProofPackage::decode(&pkg.encode()).unwrap().commitment());
+        assert_eq!(
+            c1,
+            ProofPackage::decode(&pkg.encode()).unwrap().commitment()
+        );
 
         // Flipping one byte of the payment changes the commitment.
         let mut tampered = pkg.clone();

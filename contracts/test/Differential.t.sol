@@ -39,7 +39,22 @@ contract DifferentialTest is Test {
         confs = uint32(json.readUint(".requiredConfs"));
 
         checkpointId = keccak256("regtest-100");
-        registry.setCheckpoint(checkpointId, 100, anchorHash, anchorBits, 0);
+        registry.setCheckpoint(
+            checkpointId,
+            uint32(json.readUint(".anchorHeight")),
+            anchorHash,
+            anchorBits,
+            uint32(json.readUint(".anchorTime")),
+            uint32(json.readUint(".epochStartTime")),
+            _recents()
+        );
+    }
+
+    function _recents() internal view returns (uint32[11] memory r) {
+        uint256[] memory a = json.readUintArray(".recentTimestamps");
+        for (uint256 i = 0; i < 11; i++) {
+            r[i] = uint32(a[i]);
+        }
     }
 
     receive() external payable {}
@@ -149,5 +164,53 @@ contract DifferentialTest is Test {
         uint256 id = _openAndClaim(pkg);
         vm.expectRevert(Settler.NoFraudProven.selector);
         settler.challengeMerkle(id, pkg);
+    }
+
+    // ---- PR1 fixes: SegWit canonicity, Merkle shape, MTP -----------------
+
+    function test_validSegwit_finalizes() public {
+        bytes memory pkg = _pkg("valid_segwit");
+        uint256 id = _openAndClaim(pkg);
+        vm.warp(block.timestamp + WINDOW + 1);
+        uint256 beforeBal = BENEFICIARY.balance;
+        settler.finalize(id);
+        assertEq(BENEFICIARY.balance, beforeBal + ASSET, "segwit-origin payment settles");
+    }
+
+    function test_segwitWireTxBytes_defeatedByMerkle() public {
+        // Wire bytes hash to the wtxid, not the txid -> Merkle root mismatch.
+        bytes memory pkg = _pkg("segwit_wire_txbytes");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengeMerkle(id, pkg);
+        assertEq(uint8(settler.statusOf(id)), uint8(Settler.Status.Open));
+    }
+
+    function test_merkleBadDepth_defeated() public {
+        bytes memory pkg = _pkg("merkle_bad_depth");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengeMerkle(id, pkg);
+        assertEq(uint8(settler.statusOf(id)), uint8(Settler.Status.Open));
+    }
+
+    function test_merkleForgedDuplicate_defeated() public {
+        bytes memory pkg = _pkg("merkle_forged_duplicate");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengeMerkle(id, pkg);
+        assertEq(uint8(settler.statusOf(id)), uint8(Settler.Status.Open));
+    }
+
+    function test_mtpViolation_defeatedByTimestamp() public {
+        bytes memory pkg = _pkg("mtp_violation");
+        uint256 id = _openAndClaim(pkg);
+        settler.challengeTimestamp(id, pkg, _index("mtp_violation"));
+        assertEq(uint8(settler.statusOf(id)), uint8(Settler.Status.Open));
+    }
+
+    function test_validClaim_survivesTimestampChallenge() public {
+        // A valid package must also survive the new timestamp challenge.
+        bytes memory pkg = _pkg("valid");
+        uint256 id = _openAndClaim(pkg);
+        vm.expectRevert(Settler.NoFraudProven.selector);
+        settler.challengeTimestamp(id, pkg, 0);
     }
 }

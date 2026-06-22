@@ -114,7 +114,15 @@ fn start_anvil() -> Anvil {
 fn forge_create(contract: &str, args: &[&str]) -> String {
     let mut cmd = Command::new(fb("forge"));
     cmd.current_dir(contracts_dir());
-    cmd.args(["create", "--rpc-url", RPC, "--private-key", OP_KEY, "--broadcast", contract]);
+    cmd.args([
+        "create",
+        "--rpc-url",
+        RPC,
+        "--private-key",
+        OP_KEY,
+        "--broadcast",
+        contract,
+    ]);
     if !args.is_empty() {
         cmd.arg("--constructor-args");
         cmd.args(args);
@@ -182,14 +190,20 @@ fn advance_time(secs: u64) {
 const ANCHOR_TIME: u32 = 1_700_000_000;
 
 fn build_anchor(params: &Params) -> Checkpoint {
-    let b = mine_block(params, Hash256::ZERO, &[coinbase(0, 0, vec![0x51])], ANCHOR_TIME);
+    let b = mine_block(
+        params,
+        Hash256::ZERO,
+        &[coinbase(0, 0, vec![0x51])],
+        ANCHOR_TIME,
+    );
     Checkpoint {
         height: 100,
         block_hash: b.header.block_hash(),
         bits: params.pow_limit_bits,
         time: b.header.time,
         epoch_start_time: b.header.time,
-        recent_timestamps: vec![b.header.time],
+        // 11 timestamps ending at the anchor, for median-time-past.
+        recent_timestamps: (0..11).map(|i| b.header.time - 600 * (10 - i)).collect(),
     }
 }
 
@@ -204,7 +218,12 @@ fn build_chain(
 ) -> Vec<ScannedBlock> {
     let cb = coinbase(1, 50_0000_0000, vec![0x6a]);
     let pay = payment_tx(cb.txid(), 0, script.to_vec(), value);
-    let b0 = mine_block(params, anchor.block_hash, &[cb.clone(), pay.clone()], anchor.time + 600);
+    let b0 = mine_block(
+        params,
+        anchor.block_hash,
+        &[cb.clone(), pay.clone()],
+        anchor.time + 600,
+    );
     let mut blocks = vec![ScannedBlock {
         header: b0.header.clone(),
         txs: vec![cb, pay],
@@ -270,7 +289,11 @@ impl Ctx {
     }
 
     fn status(&self, id: u64) -> u8 {
-        parse_u256_hex(&cast_call(&self.settler, "statusOf(uint256)", &[id.to_string()])) as u8
+        parse_u256_hex(&cast_call(
+            &self.settler,
+            "statusOf(uint256)",
+            &[id.to_string()],
+        )) as u8
     }
 
     fn now(&self) -> u64 {
@@ -309,28 +332,41 @@ fn main() {
     println!("[setup] anvil up; deploying contracts...");
 
     let registry = forge_create("src/CheckpointRegistry.sol:CheckpointRegistry", &[OWNER]);
-    let settler =
-        forge_create("src/Settler.sol:Settler", &[registry.as_str(), &WINDOW_SECS.to_string()]);
+    let settler = forge_create(
+        "src/Settler.sol:Settler",
+        &[registry.as_str(), &WINDOW_SECS.to_string()],
+    );
     println!("[setup] registry={registry}  settler={settler}");
 
     let params = Params::regtest();
     let anchor = build_anchor(&params);
     let cp_id = hexpfx(&keccak256(b"keystone-regtest-anchor"));
 
+    let recents = anchor
+        .recent_timestamps
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     cast_send(
         OP_KEY,
         &registry,
-        "setCheckpoint(bytes32,uint32,bytes32,uint32,uint32)",
+        "setCheckpoint(bytes32,uint32,bytes32,uint32,uint32,uint32,uint32[11])",
         &[
             cp_id.clone(),
             anchor.height.to_string(),
             hexpfx(&anchor.block_hash.0),
             anchor.bits.to_string(),
             anchor.time.to_string(),
+            anchor.epoch_start_time.to_string(),
+            format!("[{recents}]"),
         ],
         None,
     );
-    println!("[setup] checkpoint registered at height {}\n", anchor.height);
+    println!(
+        "[setup] checkpoint registered at height {}\n",
+        anchor.height
+    );
 
     let mut ctx = Ctx {
         settler,
@@ -360,17 +396,29 @@ fn scenario_happy(ctx: &mut Ctx) {
     let loc = scan_for_payment(&blocks, &script, ctx.min_sats).expect("watcher sees payment");
     let pkg = build_package(&blocks, &loc);
     let order = ctx.order_params(&script);
-    check(assess_claim(&ctx.params, &order, &pkg).is_none(), "watcher: package is valid");
+    check(
+        assess_claim(&ctx.params, &order, &pkg).is_none(),
+        "watcher: package is valid",
+    );
 
     ctx.claim(CLAIMER_KEY, id, &pkg.encode());
 
     let before = balance(BENEFICIARY);
     advance_time(WINDOW_SECS + 5);
-    cast_send(CLAIMER_KEY, &ctx.settler, "finalize(uint256)", &[id.to_string()], None);
+    cast_send(
+        CLAIMER_KEY,
+        &ctx.settler,
+        "finalize(uint256)",
+        &[id.to_string()],
+        None,
+    );
     let after = balance(BENEFICIARY);
 
     check(ctx.status(id) == ST_FINALIZED, "order finalized");
-    check(after - before == ONE_ETH, "beneficiary received the locked asset");
+    check(
+        after - before == ONE_ETH,
+        "beneficiary received the locked asset",
+    );
 }
 
 fn scenario_false_claim(ctx: &mut Ctx) {
@@ -388,7 +436,10 @@ fn scenario_false_claim(ctx: &mut Ctx) {
     ctx.claim(CLAIMER_KEY, id, &pkg.encode());
 
     let challenge = assess_claim(&ctx.params, &order, &pkg);
-    check(challenge == Some(Challenge::Confirmations), "challenger: insufficient confirmations");
+    check(
+        challenge == Some(Challenge::Confirmations),
+        "challenger: insufficient confirmations",
+    );
 
     let bond_before = balance(CHALLENGER_ADDR);
     cast_send(
@@ -413,11 +464,20 @@ fn scenario_expired_refund(ctx: &mut Ctx) {
     advance_time(100);
     let before = balance(SOLVER_ADDR);
     // Sent from the operator so gas does not muddy the solver balance check.
-    cast_send(OP_KEY, &ctx.settler, "refundExpired(uint256)", &[id.to_string()], None);
+    cast_send(
+        OP_KEY,
+        &ctx.settler,
+        "refundExpired(uint256)",
+        &[id.to_string()],
+        None,
+    );
     let after = balance(SOLVER_ADDR);
 
     check(ctx.status(id) == ST_REFUNDED, "order refunded");
-    check(after - before == ONE_ETH, "solver reclaimed the locked asset");
+    check(
+        after - before == ONE_ETH,
+        "solver reclaimed the locked asset",
+    );
 }
 
 fn scenario_insufficient_payment(ctx: &mut Ctx) {
@@ -435,7 +495,10 @@ fn scenario_insufficient_payment(ctx: &mut Ctx) {
     ctx.claim(CLAIMER_KEY, id, &pkg.encode());
 
     let challenge = assess_claim(&ctx.params, &order, &pkg);
-    check(challenge == Some(Challenge::Payment), "challenger: payment below minimum");
+    check(
+        challenge == Some(Challenge::Payment),
+        "challenger: payment below minimum",
+    );
 
     cast_send(
         CHALLENGER_KEY,
@@ -444,5 +507,8 @@ fn scenario_insufficient_payment(ctx: &mut Ctx) {
         &[id.to_string(), hexpfx(&pkg.encode()), hexpfx(&script)],
         None,
     );
-    check(ctx.status(id) == ST_OPEN, "underpaying claim defeated; order reopened");
+    check(
+        ctx.status(id) == ST_OPEN,
+        "underpaying claim defeated; order reopened",
+    );
 }

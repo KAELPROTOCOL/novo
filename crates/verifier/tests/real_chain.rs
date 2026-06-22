@@ -135,7 +135,10 @@ fn rejects_tampered_proof_of_work() {
     bad.nonce ^= 0x1;
     let err = verify_headers(&params, &checkpoint, &[bad]).unwrap_err();
     assert!(
-        matches!(err, keystone_verifier::chain::ChainError::Header { height: 2016, .. }),
+        matches!(
+            err,
+            keystone_verifier::chain::ChainError::Header { height: 2016, .. }
+        ),
         "expected PoW failure, got {err:?}"
     );
 }

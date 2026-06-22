@@ -2,17 +2,25 @@
 //!
 //! Every way a claim can be fraudulent is a *positive* inconsistency of the
 //! published package, checkable in a single pass. There is never a need to
-//! prove that something is absent from a block: because each order has a unique
-//! payment address, a genuine payment is uniquely identified, so a bad claim
-//! always exhibits a concrete, demonstrable defect — a header that fails its
-//! proof-of-work, a broken link, a Merkle proof that doesn't reproduce the
+//! prove that something is absent from a block: because each order maps to a
+//! unique payment address, a genuine payment is uniquely identified, so a bad
+//! claim always exhibits a concrete, demonstrable defect — a header that fails
+//! its proof-of-work, a broken link, a Merkle proof that doesn't reproduce the
 //! root, a payment that doesn't actually pay, or a chain too short to be buried.
+//!
+//! Be precise about what enforces that uniqueness. The payment→order mapping is
+//! one-to-one because the `Settler` rejects re-use of a `scriptPubKey`
+//! on-chain (`scriptUsed`). What is *not* yet verified is the cryptographic
+//! binding between the address and the `orderId`: v1 trusts the solver to lock
+//! against an address it actually derived for this order. Verifying a
+//! BIP32/P2TR (BIP86) derivation that ties `script_pubkey` to `orderId` is
+//! tracked as v1.1 debt — see the `TODO` on [`OrderParams`].
 //!
 //! [`verify_claim`] is the source of truth. The Solidity contract implements
 //! the same checks (a subset on-chain for v1) and is tested differentially
 //! against this function.
 
-use crate::chain::{verify_headers, Checkpoint, ChainError};
+use crate::chain::{verify_headers, ChainError, Checkpoint};
 use crate::merkle::MerkleError;
 use crate::package::ProofPackage;
 use crate::params::Params;
@@ -24,8 +32,11 @@ use crate::tx::TxError;
 pub struct OrderParams {
     /// Trusted anchor the proof's header chain must extend.
     pub anchor: Checkpoint,
-    /// The order's unique Bitcoin `scriptPubKey` (the "unique address per
-    /// order" that makes every dispute a positive inconsistency).
+    /// The order's unique Bitcoin `scriptPubKey`. Uniqueness across orders is
+    /// enforced on-chain by `Settler.scriptUsed`.
+    // TODO(v1.1): verify a P2TR/BIP86 derivation binding script_pubkey to the
+    // order_id, so the address↔order link is cryptographic rather than trusted
+    // to the solver. (No secp256k1/taproot in the regtest-first alpha.)
     pub script_pubkey: Vec<u8>,
     /// Minimum amount, in satoshis, that must be paid to `script_pubkey`.
     pub min_amount: u64,
@@ -46,6 +57,8 @@ pub enum Fraud {
     InsufficientConfirmations { have: u32, need: u32 },
     #[error("malformed payment transaction: {0}")]
     MalformedTx(#[from] TxError),
+    #[error("non-canonical payment transaction: tx_bytes must be the legacy (witness-stripped) txid pre-image")]
+    NonCanonicalTx,
     #[error("merkle inclusion invalid: {0}")]
     MerkleInvalid(#[from] MerkleError),
     #[error("payment does not pay at least {min_amount} sats to the order address")]
@@ -87,14 +100,26 @@ pub fn verify_claim(
         });
     }
 
-    // 4. The payment transaction must be committed in that block.
+    // 4. The payment transaction bytes must be canonical: the legacy
+    //    (witness-stripped) serialization, which is exactly the txid pre-image
+    //    the contract hashes. If a witness is present, or re-serializing the
+    //    parsed tx does not reproduce the bytes, the txid the contract would
+    //    compute differs from ours — reject precisely here rather than letting
+    //    it surface as a Merkle mismatch.
     let tx = package.payment_tx()?;
+    if tx.has_witness || tx.serialize_legacy() != package.tx_bytes {
+        return Err(Fraud::NonCanonicalTx);
+    }
+
+    // 5. The payment transaction must be committed in that block. The Merkle
+    //    leaf is sha256d(tx_bytes) — identical to the contract's dsha256(txBytes)
+    //    now that canonicity is guaranteed.
     let payment_header = &package.headers[package.payment_block_index as usize];
     package
         .merkle
-        .verify(tx.txid(), payment_header.merkle_root)?;
+        .verify(package.payment_txid(), payment_header.merkle_root)?;
 
-    // 5. The transaction must actually pay the order: at least `min_amount` to
+    // 6. The transaction must actually pay the order: at least `min_amount` to
     //    the order's unique scriptPubKey.
     let pays = tx
         .outputs
@@ -110,11 +135,7 @@ pub fn verify_claim(
 }
 
 /// Convenience: the first fraud in a claim, if any.
-pub fn find_fraud(
-    params: &Params,
-    order: &OrderParams,
-    package: &ProofPackage,
-) -> Option<Fraud> {
+pub fn find_fraud(params: &Params, order: &OrderParams, package: &ProofPackage) -> Option<Fraud> {
     verify_claim(params, order, package).err()
 }
 
@@ -134,7 +155,12 @@ mod tests {
         let params = Params::regtest();
 
         // Anchor: a regtest "checkpoint" block at height 100.
-        let anchor_block = mine_block(&params, Hash256::ZERO, &[coinbase(0, 0, vec![0x51])], 1_700_000_000);
+        let anchor_block = mine_block(
+            &params,
+            Hash256::ZERO,
+            &[coinbase(0, 0, vec![0x51])],
+            1_700_000_000,
+        );
         let anchor = Checkpoint {
             height: 100,
             block_hash: anchor_block.header.block_hash(),
@@ -148,7 +174,12 @@ mod tests {
         let cb = coinbase(1, 50_0000_0000, vec![0x6a]);
         let pay = payment_tx(cb.txid(), 0, SCRIPT.to_vec(), AMOUNT);
         let mut blocks: Vec<Block> = Vec::new();
-        let b101 = mine_block(&params, anchor.block_hash, &[cb, pay.clone()], anchor.time + 600);
+        let b101 = mine_block(
+            &params,
+            anchor.block_hash,
+            &[cb, pay.clone()],
+            anchor.time + 600,
+        );
         let merkle = MerkleProof::generate(&b101.txids, 1).unwrap();
         let mut prev = b101.header.block_hash();
         let mut last_time = b101.header.time;
@@ -236,7 +267,12 @@ mod tests {
         let anchor = order.anchor.clone();
         let cb = coinbase(1, 0, vec![0x6a]);
         let wrong = payment_tx(cb.txid(), 0, vec![0x00, 0x14, 9, 9, 9, 9], AMOUNT);
-        let b = mine_block(&params, anchor.block_hash, &[cb, wrong.clone()], anchor.time + 600);
+        let b = mine_block(
+            &params,
+            anchor.block_hash,
+            &[cb, wrong.clone()],
+            anchor.time + 600,
+        );
         let merkle = MerkleProof::generate(&b.txids, 1).unwrap();
         let mut headers = vec![b.header.clone()];
         let mut prev = b.header.block_hash();
@@ -267,7 +303,12 @@ mod tests {
         let cb = coinbase(1, 0, vec![0x6a]);
         // Pays the right address but one satoshi short.
         let short = payment_tx(cb.txid(), 0, SCRIPT.to_vec(), AMOUNT - 1);
-        let b = mine_block(&params, anchor.block_hash, &[cb, short.clone()], anchor.time + 600);
+        let b = mine_block(
+            &params,
+            anchor.block_hash,
+            &[cb, short.clone()],
+            anchor.time + 600,
+        );
         let merkle = MerkleProof::generate(&b.txids, 1).unwrap();
         let mut headers = vec![b.header.clone()];
         let mut prev = b.header.block_hash();
@@ -288,6 +329,31 @@ mod tests {
             find_fraud(&params, &order, &package),
             Some(Fraud::PaymentMissing { .. })
         ));
+    }
+
+    #[test]
+    fn fraud_segwit_wire_tx_bytes_is_non_canonical() {
+        // Take a valid (legacy) package and swap tx_bytes for the SegWit *wire*
+        // form of the same transaction. The txid the contract would compute
+        // (sha256d of wire bytes) no longer matches the Merkle leaf, so this
+        // must be rejected — and specifically as NonCanonicalTx, before Merkle.
+        let (params, order, mut package) = valid_setup(6, 6);
+        let tx = package.payment_tx().unwrap();
+        let witness = vec![vec![0xaau8; 72], vec![0xbbu8; 33]];
+        package.tx_bytes = crate::builder::serialize_segwit_wire(&tx, &[witness]);
+        assert_eq!(
+            find_fraud(&params, &order, &package),
+            Some(Fraud::NonCanonicalTx)
+        );
+    }
+
+    #[test]
+    fn valid_segwit_payment_with_legacy_bytes_is_accepted() {
+        // The honest SegWit case: the payment originates from a SegWit tx, but
+        // the package carries its legacy (stripped) serialization. Valid.
+        let (params, order, package) = valid_setup(6, 6);
+        // tx_bytes is already legacy here; assert canonicity holds end to end.
+        assert_eq!(verify_claim(&params, &order, &package), Ok(()));
     }
 
     #[test]

@@ -173,6 +173,11 @@ contract Settler {
         if (o.status != Status.Open) revert BadStatus(o.status, Status.Open);
         if (msg.value != o.requiredBond) revert WrongBond(msg.value, o.requiredBond);
 
+        // Optimism is about Bitcoin *validity*, not structural well-formedness:
+        // reject a package that cannot even be parsed, so no un-challengeable
+        // (locate-reverting) claim can ever reach finalize.
+        package.locate();
+
         o.status = Status.Claimed;
         o.claimer = msg.sender;
         o.bond = msg.value;
@@ -201,11 +206,25 @@ contract Settler {
         _defeatClaim(orderId, 1);
     }
 
+    // MAINNET-PREREQUISITE: on-chain retarget. challengeBits assumes difficulty
+    // is constant (the checkpoint's bits), which holds for regtest
+    // (no_retargeting) and within a single mainnet difficulty period. Verifying
+    // the full 2016-block retarget on-chain — already implemented in the Rust
+    // reference — is required before mainnet, then differentially tested here.
     function challengeBits(uint256 orderId, bytes calldata package, uint256 headerIndex) external {
         Order storage o = _requireChallengeable(orderId, package);
         uint32 expectedBits = registry.get(o.checkpointId).bits;
         if (!package.bitsFraud(headerIndex, expectedBits)) revert NoFraudProven();
         _defeatClaim(orderId, 2);
+    }
+
+    function challengeTimestamp(uint256 orderId, bytes calldata package, uint256 headerIndex)
+        external
+    {
+        Order storage o = _requireChallengeable(orderId, package);
+        uint32[11] memory recents = registry.get(o.checkpointId).recentTimestamps;
+        if (!package.timestampFraud(headerIndex, recents)) revert NoFraudProven();
+        _defeatClaim(orderId, 6);
     }
 
     function challengeConfirmations(uint256 orderId, bytes calldata package) external {

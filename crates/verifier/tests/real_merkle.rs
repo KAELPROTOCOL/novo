@@ -17,8 +17,8 @@ fn h(s: &str) -> Hash256 {
 
 #[test]
 fn merkle_root_reconstructs_real_block_header_commitment() {
-    let header = BlockHeader::parse(&hex::decode(BLOCK_170_HEADER.replace('\n', "")).unwrap())
-        .unwrap();
+    let header =
+        BlockHeader::parse(&hex::decode(BLOCK_170_HEADER.replace('\n', "")).unwrap()).unwrap();
     let txids = [h(COINBASE_TXID), h(PAYMENT_TXID)];
 
     let root = merkle_root(&txids).unwrap();
@@ -28,13 +28,14 @@ fn merkle_root_reconstructs_real_block_header_commitment() {
 
 #[test]
 fn payment_inclusion_proof_verifies_against_header() {
-    let header = BlockHeader::parse(&hex::decode(BLOCK_170_HEADER.replace('\n', "")).unwrap())
-        .unwrap();
+    let header =
+        BlockHeader::parse(&hex::decode(BLOCK_170_HEADER.replace('\n', "")).unwrap()).unwrap();
     let txids = [h(COINBASE_TXID), h(PAYMENT_TXID)];
 
     // Generated proof for the payment (index 1) matches the explorer's proof:
     // a single sibling (the coinbase) on the right path.
     let proof = MerkleProof::generate(&txids, 1).unwrap();
+    assert_eq!(proof.total_transactions, 2);
     assert_eq!(proof.siblings, vec![h(COINBASE_TXID)]);
     proof
         .verify(h(PAYMENT_TXID), header.merkle_root)
@@ -43,10 +44,11 @@ fn payment_inclusion_proof_verifies_against_header() {
 
 #[test]
 fn forged_payment_does_not_verify() {
-    let header = BlockHeader::parse(&hex::decode(BLOCK_170_HEADER.replace('\n', "")).unwrap())
-        .unwrap();
+    let header =
+        BlockHeader::parse(&hex::decode(BLOCK_170_HEADER.replace('\n', "")).unwrap()).unwrap();
     let proof = MerkleProof {
         tx_index: 1,
+        total_transactions: 2,
         siblings: vec![h(COINBASE_TXID)],
     };
     // A different (forged) txid at the same position cannot match the root.

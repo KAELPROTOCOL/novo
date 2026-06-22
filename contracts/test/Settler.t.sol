@@ -2,15 +2,20 @@
 pragma solidity ^0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {stdJson} from "forge-std/StdJson.sol";
 import {CheckpointRegistry} from "../src/CheckpointRegistry.sol";
 import {Settler} from "../src/Settler.sol";
 
 /// @notice State-machine tests for the Settler, independent of Bitcoin proofs:
 /// opening, bonding, the challenge window, finalize and refund transitions.
 contract SettlerTest is Test {
+    using stdJson for string;
+
     CheckpointRegistry internal registry;
     Settler internal settler;
     bytes32 internal cp;
+    /// A structurally well-formed package (claim now validates structure).
+    bytes internal validPkg;
 
     address internal solver = address(0x5011);
     address internal beneficiary = address(0xBEEF);
@@ -25,7 +30,9 @@ contract SettlerTest is Test {
         registry = new CheckpointRegistry(address(this));
         settler = new Settler(registry, WINDOW);
         cp = keccak256("cp");
-        registry.setCheckpoint(cp, 100, bytes32(uint256(1)), 0x207fffff, 0);
+        uint32[11] memory recents; // zeros: these tests don't exercise MTP
+        registry.setCheckpoint(cp, 100, bytes32(uint256(1)), 0x207fffff, 0, 0, recents);
+        validPkg = vm.readFile("test/vectors.json").readBytes(".cases.valid.package");
         vm.deal(solver, 100 ether);
         vm.deal(claimer, 100 ether);
     }
@@ -82,19 +89,19 @@ contract SettlerTest is Test {
     function test_claim_revertsIfNotOpen() public {
         uint256 id = _open();
         vm.prank(claimer);
-        settler.claim{value: BOND}(id, hex"abcd");
+        settler.claim{value: BOND}(id, validPkg);
         // second claim on a Claimed order
         vm.prank(claimer);
         vm.expectRevert(
             abi.encodeWithSelector(Settler.BadStatus.selector, Settler.Status.Claimed, Settler.Status.Open)
         );
-        settler.claim{value: BOND}(id, hex"abcd");
+        settler.claim{value: BOND}(id, validPkg);
     }
 
     function test_finalize_revertsBeforeWindow() public {
         uint256 id = _open();
         vm.prank(claimer);
-        settler.claim{value: BOND}(id, hex"abcd");
+        settler.claim{value: BOND}(id, validPkg);
         vm.expectRevert(Settler.WindowNotElapsed.selector);
         settler.finalize(id);
     }
@@ -102,7 +109,7 @@ contract SettlerTest is Test {
     function test_finalize_paysBeneficiaryAndReturnsBond() public {
         uint256 id = _open();
         vm.prank(claimer);
-        settler.claim{value: BOND}(id, hex"abcd");
+        settler.claim{value: BOND}(id, validPkg);
 
         vm.warp(block.timestamp + WINDOW + 1);
         uint256 benBefore = beneficiary.balance;
@@ -132,7 +139,7 @@ contract SettlerTest is Test {
     function test_refund_revertsWhenClaimed() public {
         uint256 id = _open();
         vm.prank(claimer);
-        settler.claim{value: BOND}(id, hex"abcd");
+        settler.claim{value: BOND}(id, validPkg);
         vm.warp(block.timestamp + 2 days);
         // A claimed order is not refundable via the Open path.
         vm.expectRevert(
@@ -144,16 +151,16 @@ contract SettlerTest is Test {
     function test_challenge_revertsAfterWindow() public {
         uint256 id = _open();
         vm.prank(claimer);
-        settler.claim{value: BOND}(id, hex"abcd");
+        settler.claim{value: BOND}(id, validPkg);
         vm.warp(block.timestamp + WINDOW + 1);
         vm.expectRevert(Settler.WindowElapsed.selector);
-        settler.challengeConfirmations(id, hex"abcd");
+        settler.challengeConfirmations(id, validPkg);
     }
 
     function test_challenge_revertsOnCommitmentMismatch() public {
         uint256 id = _open();
         vm.prank(claimer);
-        settler.claim{value: BOND}(id, hex"abcd");
+        settler.claim{value: BOND}(id, validPkg);
         // Different bytes than committed -> treated as no fraud proven.
         vm.expectRevert(Settler.NoFraudProven.selector);
         settler.challengeConfirmations(id, hex"abcdef");

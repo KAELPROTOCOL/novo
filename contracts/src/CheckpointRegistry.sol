@@ -13,6 +13,8 @@ contract CheckpointRegistry {
         bytes32 blockHash; // internal byte order, as hashed
         uint32 bits; // compact target in force at this checkpoint
         uint32 time;
+        uint32 epochStartTime; // first block of the difficulty epoch (for retarget; see Settler)
+        uint32[11] recentTimestamps; // oldest-first, ending at `height`; feeds median-time-past
         bool exists;
     }
 
@@ -41,12 +43,24 @@ contract CheckpointRegistry {
     }
 
     /// @notice Register or update a checkpoint under `id`.
-    function setCheckpoint(bytes32 id, uint32 height, bytes32 blockHash, uint32 bits, uint32 time)
-        external
-        onlyOwner
-    {
-        _checkpoints[id] =
-            Checkpoint({height: height, blockHash: blockHash, bits: bits, time: time, exists: true});
+    function setCheckpoint(
+        bytes32 id,
+        uint32 height,
+        bytes32 blockHash,
+        uint32 bits,
+        uint32 time,
+        uint32 epochStartTime,
+        uint32[11] calldata recentTimestamps
+    ) external onlyOwner {
+        _checkpoints[id] = Checkpoint({
+            height: height,
+            blockHash: blockHash,
+            bits: bits,
+            time: time,
+            epochStartTime: epochStartTime,
+            recentTimestamps: recentTimestamps,
+            exists: true
+        });
         emit CheckpointSet(id, height, blockHash, bits);
     }
 

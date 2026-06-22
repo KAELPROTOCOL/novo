@@ -27,6 +27,6 @@ pub mod u256;
 
 pub use fraud::{verify_claim, Fraud, OrderParams};
 pub use hash::{keccak256, sha256, sha256d, Hash256};
-pub use package::ProofPackage;
 pub use header::BlockHeader;
+pub use package::ProofPackage;
 pub use u256::U256;

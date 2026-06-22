@@ -59,6 +59,44 @@ pub fn payment_tx(
     }
 }
 
+/// Serialize a transaction in SegWit **wire** form (marker `00`, flag `01`,
+/// per-input witness stacks) — the non-canonical shape used to build the
+/// `segwit_wire_txbytes` fixture. `witnesses[i]` is input `i`'s stack of items.
+///
+/// This is test/fixture infrastructure: it deliberately produces the wire form
+/// whose `sha256d` is the *wtxid*, not the txid, so that putting it in a
+/// package is a demonstrable inconsistency.
+pub fn serialize_segwit_wire(tx: &Transaction, witnesses: &[Vec<Vec<u8>>]) -> Vec<u8> {
+    use crate::tx::write_var_int;
+    let mut out = Vec::new();
+    out.extend_from_slice(&tx.version.to_le_bytes());
+    out.push(0x00); // marker
+    out.push(0x01); // flag
+    write_var_int(&mut out, tx.inputs.len() as u64);
+    for input in &tx.inputs {
+        out.extend_from_slice(&input.previous_output.txid.0);
+        out.extend_from_slice(&input.previous_output.vout.to_le_bytes());
+        write_var_int(&mut out, input.script_sig.len() as u64);
+        out.extend_from_slice(&input.script_sig);
+        out.extend_from_slice(&input.sequence.to_le_bytes());
+    }
+    write_var_int(&mut out, tx.outputs.len() as u64);
+    for output in &tx.outputs {
+        out.extend_from_slice(&output.value.to_le_bytes());
+        write_var_int(&mut out, output.script_pubkey.len() as u64);
+        out.extend_from_slice(&output.script_pubkey);
+    }
+    for stack in witnesses {
+        write_var_int(&mut out, stack.len() as u64);
+        for item in stack {
+            write_var_int(&mut out, item.len() as u64);
+            out.extend_from_slice(item);
+        }
+    }
+    out.extend_from_slice(&tx.lock_time.to_le_bytes());
+    out
+}
+
 /// A mined regtest block: its header plus the txids it commits to.
 pub struct Block {
     pub header: BlockHeader,
@@ -66,12 +104,7 @@ pub struct Block {
 }
 
 /// Assemble and mine a regtest block on top of `prev_hash`.
-pub fn mine_block(
-    params: &Params,
-    prev_hash: Hash256,
-    txs: &[Transaction],
-    time: u32,
-) -> Block {
+pub fn mine_block(params: &Params, prev_hash: Hash256, txs: &[Transaction], time: u32) -> Block {
     let txids: Vec<Hash256> = txs.iter().map(|t| t.txid()).collect();
     let root = merkle_root(&txids).expect("block has at least one transaction");
 
@@ -90,10 +123,7 @@ pub fn mine_block(
         }
         header.nonce += 1;
     }
-    Block {
-        header,
-        txids,
-    }
+    Block { header, txids }
 }
 
 #[cfg(test)]
@@ -109,9 +139,6 @@ mod tests {
 
         // PoW holds and merkle root matches the txids.
         assert!(block.header.check_pow().is_ok());
-        assert_eq!(
-            block.header.merkle_root,
-            merkle_root(&block.txids).unwrap()
-        );
+        assert_eq!(block.header.merkle_root, merkle_root(&block.txids).unwrap());
     }
 }

@@ -43,8 +43,19 @@ contract EndToEndTest is Test {
 
         json = vm.readFile("test/vectors.json");
         cp = keccak256("anchor");
+        uint32[11] memory recents;
+        uint256[] memory a = json.readUintArray(".recentTimestamps");
+        for (uint256 i = 0; i < 11; i++) {
+            recents[i] = uint32(a[i]);
+        }
         registry.setCheckpoint(
-            cp, 100, json.readBytes32(".anchorHash"), uint32(json.readUint(".anchorBits")), 0
+            cp,
+            uint32(json.readUint(".anchorHeight")),
+            json.readBytes32(".anchorHash"),
+            uint32(json.readUint(".anchorBits")),
+            uint32(json.readUint(".anchorTime")),
+            uint32(json.readUint(".epochStartTime")),
+            recents
         );
         script = json.readBytes(".script");
         minSats = uint64(json.readUint(".minAmountSats"));

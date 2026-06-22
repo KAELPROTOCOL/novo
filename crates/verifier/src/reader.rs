@@ -127,7 +127,9 @@ mod tests {
         assert_eq!(Reader::new(&[0xfc]).var_int().unwrap(), 0xfc);
         assert_eq!(Reader::new(&[0xfd, 0xfd, 0x00]).var_int().unwrap(), 0xfd);
         assert_eq!(
-            Reader::new(&[0xfe, 0x00, 0x00, 0x01, 0x00]).var_int().unwrap(),
+            Reader::new(&[0xfe, 0x00, 0x00, 0x01, 0x00])
+                .var_int()
+                .unwrap(),
             0x0001_0000
         );
     }

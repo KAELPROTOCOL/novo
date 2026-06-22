@@ -89,12 +89,14 @@ pub enum Challenge {
     Pow(u32),
     Linkage(u32),
     Bits(u32),
+    Timestamp(u32),
     Confirmations,
     Merkle,
     Payment,
-    /// The reference detected a fraud that the v1 contract does not yet check
-    /// on-chain (e.g. median-time-past, or a structurally malformed package
-    /// that the contract rejects at parse time). Recorded for honesty.
+    /// The reference detected a fraud with no dedicated v1 on-chain challenge.
+    /// Today this is only reached for structurally malformed packages, which
+    /// the `Settler` already rejects at claim time (`BtcProofLib.locate`), so a
+    /// live claim never carries one. Recorded for honesty.
     ReferenceOnly(Fraud),
 }
 
@@ -115,11 +117,16 @@ pub fn assess_claim(
             Challenge::Linkage(to_index(*height))
         }
         Fraud::Chain(ChainError::WrongBits { height, .. }) => Challenge::Bits(to_index(*height)),
+        Fraud::Chain(ChainError::TimeTooOld { height, .. }) => {
+            Challenge::Timestamp(to_index(*height))
+        }
         Fraud::InsufficientConfirmations { .. } => Challenge::Confirmations,
         Fraud::MerkleInvalid(_) => Challenge::Merkle,
+        // Non-canonical (e.g. SegWit-wire) tx_bytes hash to the wrong txid, so
+        // the on-chain Merkle challenge defeats them.
+        Fraud::NonCanonicalTx => Challenge::Merkle,
         Fraud::PaymentMissing { .. } => Challenge::Payment,
-        // MTP faults and malformed-structure faults have no dedicated v1
-        // on-chain challenge; surface them honestly rather than pretend.
+        // Only structurally malformed packages remain, rejected at claim time.
         _ => Challenge::ReferenceOnly(fraud),
     };
     Some(challenge)
@@ -137,22 +144,37 @@ mod tests {
 
     /// Build an anchor + a `depth`-block chain whose first block pays the order.
     fn setup(depth: u32) -> (Params, OrderParams, Vec<ScannedBlock>) {
+        setup_paying(depth, &SCRIPT)
+    }
+
+    /// Like [`setup`] but the payment goes to an arbitrary `script`.
+    fn setup_paying(depth: u32, script: &[u8]) -> (Params, OrderParams, Vec<ScannedBlock>) {
         let params = Params::regtest();
-        let anchor_blk =
-            mine_block(&params, Hash256::ZERO, &[coinbase(0, 0, vec![0x51])], 1_700_000_000);
+        let anchor_blk = mine_block(
+            &params,
+            Hash256::ZERO,
+            &[coinbase(0, 0, vec![0x51])],
+            1_700_000_000,
+        );
         let anchor = Checkpoint {
             height: 100,
             block_hash: anchor_blk.header.block_hash(),
             bits: params.pow_limit_bits,
             time: anchor_blk.header.time,
             epoch_start_time: anchor_blk.header.time,
-            recent_timestamps: vec![anchor_blk.header.time],
+            recent_timestamps: (0..11)
+                .map(|i| anchor_blk.header.time - 600 * (10 - i))
+                .collect(),
         };
 
         let cb = coinbase(1, 50_0000_0000, vec![0x6a]);
-        let pay = payment_tx(cb.txid(), 0, SCRIPT.to_vec(), AMOUNT);
-        let b0 =
-            mine_block(&params, anchor.block_hash, &[cb.clone(), pay.clone()], anchor.time + 600);
+        let pay = payment_tx(cb.txid(), 0, script.to_vec(), AMOUNT);
+        let b0 = mine_block(
+            &params,
+            anchor.block_hash,
+            &[cb.clone(), pay.clone()],
+            anchor.time + 600,
+        );
         let mut blocks = vec![ScannedBlock {
             header: b0.header.clone(),
             txs: vec![cb, pay],
@@ -202,7 +224,10 @@ mod tests {
         let (params, order, blocks) = setup(3); // only 3 confs, need 6
         let loc = scan_for_payment(&blocks, &SCRIPT, AMOUNT).unwrap();
         let pkg = build_package(&blocks, &loc);
-        assert_eq!(assess_claim(&params, &order, &pkg), Some(Challenge::Confirmations));
+        assert_eq!(
+            assess_claim(&params, &order, &pkg),
+            Some(Challenge::Confirmations)
+        );
     }
 
     #[test]
@@ -215,6 +240,86 @@ mod tests {
         let loc = scan_for_payment(&blocks, &SCRIPT, AMOUNT).unwrap();
         let pkg = build_package(&blocks, &loc);
         // Block index 2 == header index 2 (anchor height 100, headers start 101).
-        assert_eq!(assess_claim(&params, &order, &pkg), Some(Challenge::Linkage(2)));
+        assert_eq!(
+            assess_claim(&params, &order, &pkg),
+            Some(Challenge::Linkage(2))
+        );
+    }
+
+    /// Completeness: every fraud a *live* claim can carry maps to a concrete
+    /// on-chain challenge (nothing falls through to `ReferenceOnly`). Structural
+    /// faults are excluded because the Settler rejects them at claim time.
+    #[test]
+    fn every_live_fraud_has_a_concrete_onchain_challenge() {
+        let (params, order, blocks) = setup(6);
+        let base = build_package(
+            &blocks,
+            &scan_for_payment(&blocks, &SCRIPT, AMOUNT).unwrap(),
+        );
+
+        let mine = |h: &mut keystone_verifier::BlockHeader| {
+            while h.check_pow().is_err() {
+                h.nonce += 1;
+            }
+        };
+
+        // pow
+        let mut p = base.clone();
+        p.headers[2].nonce ^= 0xffff_ffff;
+        assert_eq!(assess_claim(&params, &order, &p), Some(Challenge::Pow(2)));
+
+        // linkage
+        let mut p = base.clone();
+        p.headers[1].prev_blockhash = Hash256::ZERO;
+        mine(&mut p.headers[1]);
+        assert_eq!(
+            assess_claim(&params, &order, &p),
+            Some(Challenge::Linkage(1))
+        );
+
+        // bits
+        let mut p = base.clone();
+        p.headers[1].bits = 0x207f_fffe;
+        assert_eq!(assess_claim(&params, &order, &p), Some(Challenge::Bits(1)));
+
+        // timestamp (median-time-past)
+        let mut p = base.clone();
+        p.headers[5].time = order.anchor.time - 6000;
+        mine(&mut p.headers[5]);
+        assert_eq!(
+            assess_claim(&params, &order, &p),
+            Some(Challenge::Timestamp(5))
+        );
+
+        // merkle
+        let mut p = base.clone();
+        p.merkle.siblings[0] = Hash256::ZERO;
+        assert_eq!(assess_claim(&params, &order, &p), Some(Challenge::Merkle));
+
+        // non-canonical tx_bytes (SegWit wire) -> defeated on-chain by Merkle
+        let mut p = base.clone();
+        let tx = p.payment_tx().unwrap();
+        p.tx_bytes = keystone_verifier::builder::serialize_segwit_wire(&tx, &[vec![vec![1u8; 8]]]);
+        assert_eq!(assess_claim(&params, &order, &p), Some(Challenge::Merkle));
+
+        // confirmations (short chain)
+        let (_p2, _o2, short) = setup(3);
+        let spkg = build_package(&short, &scan_for_payment(&short, &SCRIPT, AMOUNT).unwrap());
+        assert_eq!(
+            assess_claim(&params, &order, &spkg),
+            Some(Challenge::Confirmations)
+        );
+
+        // payment (pays a different script than the order)
+        let wrong = vec![0x00u8, 0x14, 9, 9, 9, 9];
+        let (_pp, _oo, wblocks) = setup_paying(6, &wrong);
+        let wpkg = build_package(
+            &wblocks,
+            &scan_for_payment(&wblocks, &wrong, AMOUNT).unwrap(),
+        );
+        assert_eq!(
+            assess_claim(&params, &order, &wpkg),
+            Some(Challenge::Payment)
+        );
     }
 }

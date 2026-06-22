@@ -226,6 +226,37 @@ mod tests {
         assert_eq!(tx.serialize_legacy(), bytes);
     }
 
+    // A real mainnet SegWit transaction (txid d41f5de4...), wire form with
+    // marker/flag and a witness. Proves we strip the witness correctly: the
+    // txid is sha256d of the *legacy* serialization, not the wire bytes.
+    fn segwit_wire_hex() -> &'static str {
+        "020000000001016504bf2c6f9736a3af23a9693e81ef69a70e974f91c6ef3d2e38b7bedddb92a9\
+         0100000000ffffffff02e42f0200000000002251202d618c1f73d5133fdc97d545bfbf55b4cba2\
+         ab2a9d41e4596b1df6b8ea9d93480b7404000000000016001464dbbc84f12f32699ca5010faa61\
+         8d6a25559b6f02483045022100f404e977e0a3dee1e9da7708db6ce6f3cbe80e6ffbbb6364bd2c7\
+         25af200520a02201faca96001ac7f82fcea71e03b29deeaac6525c3bb8abe3b3c64544af16b6985\
+         0121025b1b8e6cd2ebc837fc57928c688b9b4d192f9001d03d1831510a6e511ca3fa5e00000000"
+    }
+
+    #[test]
+    fn segwit_txid_is_over_legacy_serialization() {
+        let wire = hex::decode(segwit_wire_hex().replace(['\n', ' '], "")).unwrap();
+        let tx = Transaction::parse(&wire).unwrap();
+        assert!(tx.has_witness, "parsed as SegWit");
+        assert_eq!(tx.inputs.len(), 1);
+        assert_eq!(tx.outputs.len(), 2);
+
+        // The wire bytes hash to the wtxid; the legacy bytes hash to the txid.
+        assert_ne!(crate::hash::sha256d(&wire).to_hex(), txid_hex());
+        assert_eq!(tx.txid().to_hex(), txid_hex());
+        // serialize_legacy is strictly shorter than the wire form (witness gone).
+        assert!(tx.serialize_legacy().len() < wire.len());
+    }
+
+    fn txid_hex() -> &'static str {
+        "d41f5de48325e79070ccd3a23005f7a3b405f3ce1faa4df09f6d71770497e9d5"
+    }
+
     #[test]
     fn rejects_trailing_bytes() {
         let mut bytes = hex::decode(legacy_tx_hex().replace(['\n', ' '], "")).unwrap();

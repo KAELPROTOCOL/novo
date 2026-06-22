@@ -30,13 +30,20 @@ doc — specifying them now "would be writing fiction." See
    the bond returns to the claimer (`finalize`). If the order instead expires
    unpaid, the solver reclaims the asset (`refundExpired`).
 
-Because **every order has a unique address**, a genuine payment is uniquely
+Because **each order maps to a unique address**, a genuine payment is uniquely
 identified, so a fraudulent claim always exhibits a concrete, positive defect —
 a header that fails its proof-of-work, a broken link, a Merkle proof that
 doesn't reproduce the root, a payment that doesn't pay, or a chain too short to
 be buried. The system never has to prove that something is *absent* from a
 block, and there is no multi-round dispute game: each fraud is checkable in a
 single transaction.
+
+That one-to-one mapping is enforced **on-chain** by the Settler, which refuses
+to reuse a `scriptPubKey` across orders (`scriptUsed`). The *cryptographic*
+binding between the address and the order id (a P2TR/BIP86 derivation) is **not
+yet implemented**: v1 trusts the solver to lock against an address it actually
+derived for the order. That binding is tracked as **v1.1 debt** (no
+secp256k1/taproot in this regtest-first slice).
 
 ---
 
@@ -81,17 +88,18 @@ high-value fraud proofs that mirror it. Parity status today:
 | Header linkage                | ✅               | ✅ (`challengeLinkage`) |
 | Difficulty / `nBits`          | ✅ (full retarget) | ⚠️ fixed-target only (`challengeBits`) |
 | Confirmation depth            | ✅               | ✅ (`challengeConfirmations`) |
-| Merkle inclusion              | ✅               | ✅ (`challengeMerkle`) |
+| Merkle inclusion + shape (CVE-2012-2459) | ✅    | ✅ (`challengeMerkle`) |
+| Transaction canonicity (legacy txid pre-image) | ✅ | ✅ (via `challengeMerkle`) |
 | Payment amount + address      | ✅               | ✅ (`challengePayment`) |
-| Median-time-past              | ✅               | ❌ (no on-chain challenge yet) |
+| Median-time-past              | ✅               | ✅ (`challengeTimestamp`) |
 
-**⚠️ / ❌ are deployment blockers for mainnet, stated plainly:** the on-chain
-difficulty check currently enforces a fixed target (correct for regtest's
-no-retargeting rule, and within a single mainnet epoch), and there is no
-on-chain median-time-past challenge. The full mainnet retarget rule and an MTP
-challenge must be added on-chain — and then differentially tested against the
-reference — before any mainnet value is at stake. They are intentionally out of
-this slice; the reference already encodes them.
+**⚠️ is the one remaining deployment blocker for mainnet, stated plainly:** the
+on-chain difficulty check enforces a fixed target (correct for regtest's
+no-retargeting rule, and within a single mainnet difficulty period). The full
+mainnet 2016-block retarget — already implemented in the Rust reference — must
+be verified on-chain, and then differentially tested here, before any mainnet
+value is at stake. It is intentionally out of this regtest-first slice and is
+marked `MAINNET-PREREQUISITE` in `Settler.challengeBits`.
 
 ---
 
