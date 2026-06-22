@@ -13,8 +13,10 @@
 //! - [`reader`]  — bounds-checked byte cursor; all parsing goes through it.
 //! - [`header`]  — the 80-byte block header and its proof-of-work check.
 
+pub mod chain;
 pub mod hash;
 pub mod header;
+pub mod params;
 pub mod reader;
 pub mod u256;
 
