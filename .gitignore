@@ -1,0 +1,9 @@
+/target
+**/target
+Cargo.lock
+contracts/out
+contracts/cache
+contracts/lib
+contracts/broadcast
+.DS_Store
+*.log

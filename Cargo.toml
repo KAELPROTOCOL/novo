@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/verifier",
+    "crates/solver",
+    "crates/watcher",
+    "crates/harness",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Keystone contributors"]
+
+[workspace.dependencies]
+keystone-verifier = { path = "crates/verifier" }
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2"
+# Test-only oracle for differential testing against an independent implementation.
+bitcoin = "0.32"

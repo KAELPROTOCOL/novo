@@ -1,0 +1,8 @@
+[package]
+name = "keystone-solver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+keystone-verifier.workspace = true

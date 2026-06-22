@@ -1,0 +1,17 @@
+[package]
+name = "keystone-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Keystone reference verifier — the canonical source of truth for Bitcoin consensus checks used by the optimistic contracts and (future) ZK circuit."
+
+[dependencies]
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+# Independent oracle: the from-scratch verifier is differentially tested against
+# rust-bitcoin on real-block fixtures, so a bug must exist in BOTH to go unnoticed.
+bitcoin.workspace = true
