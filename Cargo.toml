@@ -16,6 +16,7 @@ authors = ["Keystone contributors"]
 [workspace.dependencies]
 keystone-verifier = { path = "crates/verifier" }
 sha2 = "0.10"
+sha3 = "0.10"
 hex = "0.4"
 thiserror = "2"
 # Test-only oracle for differential testing against an independent implementation.

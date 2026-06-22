@@ -13,13 +13,20 @@
 //! - [`reader`]  — bounds-checked byte cursor; all parsing goes through it.
 //! - [`header`]  — the 80-byte block header and its proof-of-work check.
 
+pub mod builder;
 pub mod chain;
+pub mod fraud;
 pub mod hash;
 pub mod header;
+pub mod merkle;
+pub mod package;
 pub mod params;
 pub mod reader;
+pub mod tx;
 pub mod u256;
 
-pub use hash::{sha256, sha256d, Hash256};
+pub use fraud::{verify_claim, Fraud, OrderParams};
+pub use hash::{keccak256, sha256, sha256d, Hash256};
+pub use package::ProofPackage;
 pub use header::BlockHeader;
 pub use u256::U256;

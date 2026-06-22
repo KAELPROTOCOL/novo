@@ -77,6 +77,16 @@ pub fn sha256d(data: &[u8]) -> Hash256 {
     Hash256(sha256(&sha256(data)))
 }
 
+/// Ethereum's keccak-256 (not NIST SHA3-256). Used for the on-chain commitment
+/// to a proof package, so the Rust side can predict exactly what the EVM
+/// contract stores and checks.
+pub fn keccak256(data: &[u8]) -> [u8; 32] {
+    use sha3::{Digest, Keccak256};
+    let mut h = Keccak256::new();
+    h.update(data);
+    h.finalize().into()
+}
+
 /// Double-SHA256 of two concatenated 32-byte hashes — one internal Merkle node.
 pub fn merkle_parent(left: &Hash256, right: &Hash256) -> Hash256 {
     let mut buf = [0u8; 64];

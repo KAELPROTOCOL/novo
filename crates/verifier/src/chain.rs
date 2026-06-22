@@ -77,7 +77,7 @@ fn median_time_past(timestamps: &[u32]) -> u32 {
     if timestamps.is_empty() {
         return 0;
     }
-    let mut sorted: Vec<u32> = timestamps.iter().copied().collect();
+    let mut sorted: Vec<u32> = timestamps.to_vec();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]
 }
@@ -99,7 +99,7 @@ impl Walker {
             return params.pow_limit_bits;
         }
         let height = self.height + 1;
-        if height % params.retarget_interval() == 0 {
+        if height.is_multiple_of(params.retarget_interval()) {
             let old_target = U256::from_compact(self.prev_bits).expect("prev bits validated");
             let actual = self.prev_time as u64 - self.epoch_start_time as u64;
             calculate_next_target(params, old_target, actual).to_compact()
@@ -176,7 +176,7 @@ pub fn verify_headers(
 
         // Connected. Advance state.
         let hash = header.block_hash();
-        if !params.no_retargeting && height % params.retarget_interval() == 0 {
+        if !params.no_retargeting && height.is_multiple_of(params.retarget_interval()) {
             // This block begins a new difficulty epoch.
             w.epoch_start_time = header.time;
         }

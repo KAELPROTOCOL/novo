@@ -70,6 +70,7 @@ impl U256 {
     }
 
     /// Multiply by a u64, saturating to MAX on 256-bit overflow.
+    #[allow(clippy::needless_range_loop)] // index mirrors the limb position
     pub fn mul_u64(&self, m: u64) -> U256 {
         let mut out = [0u64; 4];
         let mut carry = 0u128;
@@ -121,7 +122,7 @@ impl U256 {
     /// Returns an error when the high bit is set (a negative target, which is
     /// never valid for proof-of-work) so callers can reject the header outright.
     pub fn from_compact(bits: u32) -> Result<U256, CompactError> {
-        let exponent = (bits >> 24) as u32;
+        let exponent = bits >> 24;
         let mantissa = bits & 0x007f_ffff;
         if bits & 0x0080_0000 != 0 {
             return Err(CompactError::NegativeTarget);
@@ -144,7 +145,7 @@ impl U256 {
     /// Encode as Bitcoin's compact "nBits". Mirror of [`from_compact`]; used to
     /// check that a recomputed retarget equals the value claimed in a header.
     pub fn to_compact(&self) -> u32 {
-        let mut size = (self.bit_length() + 7) / 8;
+        let mut size = self.bit_length().div_ceil(8);
         let mut compact = if size <= 3 {
             (self.limbs[0] << (8 * (3 - size))) as u32
         } else {
@@ -160,6 +161,7 @@ impl U256 {
         compact | (size << 24)
     }
 
+    #[allow(clippy::needless_range_loop)] // index also drives self.limbs[i + word]
     fn shr_bits(&self, n: u32) -> U256 {
         if n >= 256 {
             return U256::ZERO;
